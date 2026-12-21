@@ -10,6 +10,8 @@ declare module "react-native-background-upload" {
     }
 
     export interface UploadStatus extends ProgressData {
+        /** Upload ID (the `customUploadId`, or the ID returned by `startUpload`) */
+        id: string
         /** Upload progress, 0-100 */
         progress: number
         state: 'pending' | 'running' | 'cancelling'
