@@ -420,6 +420,47 @@ final class VydiaRNFileUploader: RCTEventEmitter {
     resolve(true)
   }
 
+  // MARK: Upload status
+
+  private static func status(of task: URLSessionTask) -> [String: Any]? {
+    let state: String
+    switch task.state {
+    case .running: state = "running"
+    case .suspended: state = "pending"
+    case .canceling: state = "cancelling"
+    default: return nil // completed: no longer active
+    }
+    let total = task.countOfBytesExpectedToSend
+    let sent = task.countOfBytesSent
+    return [
+      "id": task.taskDescription ?? "",
+      "progress": total > 0 ? 100.0 * Double(sent) / Double(total) : 0,
+      "state": state,
+      "bytesSent": Double(sent),
+      "totalBytes": Double(max(total, 0)),
+    ]
+  }
+
+  private func activeStatuses(_ completion: @escaping ([[String: Any]]) -> Void) {
+    UploadSessionManager.shared.session.getTasksWithCompletionHandler { _, uploadTasks, _ in
+      completion(uploadTasks.compactMap { Self.status(of: $0) })
+    }
+  }
+
+  /// Resolves the status of an active upload (`{id, progress, state, bytesSent, totalBytes}`), or `null`.
+  @objc(getUploadById:resolve:reject:)
+  func getUploadById(_ uploadId: String, resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) {
+    activeStatuses { statuses in
+      resolve(statuses.first { $0["id"] as? String == uploadId } ?? NSNull())
+    }
+  }
+
+  /// Resolves the statuses of all active uploads.
+  @objc(getUploadsList:reject:)
+  func getUploadsList(_ resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) {
+    activeStatuses { resolve($0) }
+  }
+
   // MARK: Background time
 
   /// Resolves with the remaining allowed background time, in seconds.

@@ -13,7 +13,9 @@ class GlobalRequestObserverDelegate(
   private val reactContext: ReactApplicationContext
 ) : RequestObserverDelegate {
 
-  override fun onCompleted(context: Context, uploadInfo: UploadInfo) = Unit
+  override fun onCompleted(context: Context, uploadInfo: UploadInfo) {
+    UploadRegistry.onFinished(uploadInfo.uploadId)
+  }
 
   override fun onCompletedWhileNotObserving() = Unit
 
@@ -26,6 +28,12 @@ class GlobalRequestObserverDelegate(
   }
 
   override fun onProgress(context: Context, uploadInfo: UploadInfo) {
+    UploadRegistry.onProgress(
+      uploadInfo.uploadId,
+      uploadInfo.progressPercent,
+      uploadInfo.uploadedBytes,
+      uploadInfo.totalBytes
+    )
     val params = Arguments.createMap().apply {
       putString("id", uploadInfo.uploadId)
       putInt("progress", uploadInfo.progressPercent) // 0-100

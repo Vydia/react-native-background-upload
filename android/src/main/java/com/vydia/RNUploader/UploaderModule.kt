@@ -223,7 +223,32 @@ class UploaderModule(private val reactContext: ReactApplicationContext) :
 
     customUploadId?.let { request.setUploadID(it) }
 
-    promise.resolve(request.startUpload())
+    val uploadId = request.startUpload()
+    UploadRegistry.onStarted(uploadId)
+    promise.resolve(uploadId)
+  }
+
+  /**
+   * Resolves `{id, progress (0-100), state, bytesSent, totalBytes}` for an active upload,
+   * or `null` if there is no active upload with that ID.
+   */
+  @ReactMethod
+  fun getUploadById(uploadId: String?, promise: Promise) {
+    if (uploadId == null) {
+      promise.reject(IllegalArgumentException("Upload ID must be a string"))
+      return
+    }
+    promise.resolve(UploadRegistry.status(uploadId))
+  }
+
+  /**
+   * Resolves an array of statuses (same shape as [getUploadById]) for all active uploads.
+   */
+  @ReactMethod
+  fun getUploadsList(promise: Promise) {
+    val list = Arguments.createArray()
+    UploadRegistry.allStatuses().forEach { list.pushMap(it) }
+    promise.resolve(list)
   }
 
   /**
