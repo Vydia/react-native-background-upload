@@ -1,22 +1,23 @@
+// AGP 9+ ships built-in Kotlin support and rejects the standalone Kotlin plugin.
+def agpMajorVersion = com.android.Version.ANDROID_GRADLE_PLUGIN_VERSION.tokenize('.').first().toInteger()
+
 apply plugin: 'com.android.library'
-apply plugin: 'kotlin-android'
-apply plugin: 'kotlin-parcelize'
+if (agpMajorVersion < 9) {
+    apply plugin: 'kotlin-android'
+}
+
+def safeExtGet(prop, fallback) {
+    rootProject.ext.has(prop) ? rootProject.ext.get(prop) : fallback
+}
 
 android {
     namespace "com.vydia.RNUploader"
 
-    compileSdkVersion rootProject.ext.compileSdkVersion
+    compileSdkVersion safeExtGet('compileSdkVersion', 36)
 
     defaultConfig {
-        minSdkVersion rootProject.ext.minSdkVersion
-        targetSdkVersion rootProject.ext.targetSdkVersion
-
-        versionCode 1
-        versionName "1.0"
-
-        ndk {
-            abiFilters "armeabi-v7a", "arm64-v8a", "x86_64"
-        }
+        minSdkVersion safeExtGet('minSdkVersion', 24)
+        targetSdkVersion safeExtGet('targetSdkVersion', 36)
     }
 
     lint {
@@ -27,9 +28,11 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+}
 
-    kotlinOptions {
-        jvmTarget = "17"
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     }
 }
 
@@ -39,12 +42,9 @@ repositories {
 }
 
 dependencies {
-    implementation 'com.facebook.react:react-native:+'
-
-    implementation "org.jetbrains.kotlin:kotlin-stdlib"
+    implementation 'com.facebook.react:react-android'
 
     implementation "androidx.core:core-ktx:1.12.0"
-    implementation "androidx.swiperefreshlayout:swiperefreshlayout:1.2.0"
 
     implementation 'net.gotev:uploadservice-okhttp:4.9.2'
 }

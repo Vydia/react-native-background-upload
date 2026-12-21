@@ -4,14 +4,20 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.util.Log
 import android.webkit.MimeTypeMap
-import com.facebook.react.BuildConfig
-import com.facebook.react.bridge.*
+import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.LifecycleEventListener
+import com.facebook.react.bridge.Promise
+import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.ReactContextBaseJavaModule
+import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.bridge.ReadableMap
+import com.facebook.react.bridge.ReadableType
 import net.gotev.uploadservice.UploadService
-import net.gotev.uploadservice.UploadServiceConfig.httpStack
-import net.gotev.uploadservice.UploadServiceConfig.initialize
+import net.gotev.uploadservice.UploadServiceConfig
 import net.gotev.uploadservice.data.UploadNotificationConfig
 import net.gotev.uploadservice.data.UploadNotificationStatusConfig
 import net.gotev.uploadservice.observer.request.GlobalRequestObserver
@@ -22,308 +28,259 @@ import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
 
-class UploaderModule(val reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext), LifecycleEventListener {
-  private val TAG = "UploaderBridge"
-  private var notificationChannelID = "BackgroundUploadChannel"
-  private var isGlobalRequestObserver = false
+class UploaderModule(private val reactContext: ReactApplicationContext) :
+  ReactContextBaseJavaModule(reactContext), LifecycleEventListener {
 
-  override fun getName(): String {
-    return "RNFileUploader"
-  }
+  private var notificationChannelId = DEFAULT_NOTIFICATION_CHANNEL
+  private var isGlobalRequestObserverRegistered = false
 
-  /*
-  Gets file information for the path specified.  Example valid path is: /storage/extSdCard/DCIM/Camera/20161116_074726.mp4
-  Returns an object such as: {extension: "mp4", size: "3804316", exists: true, mimeType: "video/mp4", name: "20161116_074726.mp4"}
+  override fun getName(): String = NAME
+
+  /**
+   * Gets file information for the given path, e.g. `/storage/extSdCard/DCIM/Camera/20161116_074726.mp4`.
+   * Resolves `{extension, size, exists, mimeType, name}`.
    */
   @ReactMethod
   fun getFileInfo(path: String?, promise: Promise) {
     try {
+      val file = File(requireNotNull(path) { "path must be a string." })
       val params = Arguments.createMap()
-      val fileInfo = File(path)
-      params.putString("name", fileInfo.name)
-      if (!fileInfo.exists() || !fileInfo.isFile) {
+      params.putString("name", file.name)
+      if (!file.isFile) {
         params.putBoolean("exists", false)
       } else {
         params.putBoolean("exists", true)
-        params.putString("size", fileInfo.length().toString()) //use string form of long because there is no putLong and converting to int results in a max size of 17.2 gb, which could happen.  Javascript will need to convert it to a number
+        // String form of a long: there is no putLong, and an int caps at ~2 GB. JS converts it back to a number.
+        params.putString("size", file.length().toString())
         val extension = MimeTypeMap.getFileExtensionFromUrl(path)
         params.putString("extension", extension)
-        val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension.lowercase())
-        params.putString("mimeType", mimeType)
+        params.putString("mimeType", MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension.lowercase()))
       }
       promise.resolve(params)
     } catch (exc: Exception) {
-      exc.printStackTrace()
       Log.e(TAG, exc.message, exc)
       promise.reject(exc)
     }
   }
 
-  private fun configureUploadServiceHTTPStack(options: ReadableMap, promise: Promise) {
-    var followRedirects = true
-    var followSslRedirects = true
-    var retryOnConnectionFailure = true
-    var connectTimeout = 15
-    var writeTimeout = 30
-    var readTimeout = 30
-    //TODO: make 'cache' customizable
-    if (options.hasKey("followRedirects")) {
-      if (options.getType("followRedirects") != ReadableType.Boolean) {
-        promise.reject(IllegalArgumentException("followRedirects must be a boolean."))
-        return
-      }
-      followRedirects = options.getBoolean("followRedirects")
-    }
-    if (options.hasKey("followSslRedirects")) {
-      if (options.getType("followSslRedirects") != ReadableType.Boolean) {
-        promise.reject(IllegalArgumentException("followSslRedirects must be a boolean."))
-        return
-      }
-      followSslRedirects = options.getBoolean("followSslRedirects")
-    }
-    if (options.hasKey("retryOnConnectionFailure")) {
-      if (options.getType("retryOnConnectionFailure") != ReadableType.Boolean) {
-        promise.reject(IllegalArgumentException("retryOnConnectionFailure must be a boolean."))
-        return
-      }
-      retryOnConnectionFailure = options.getBoolean("retryOnConnectionFailure")
-    }
-    if (options.hasKey("connectTimeout")) {
-      if (options.getType("connectTimeout") != ReadableType.Number) {
-        promise.reject(IllegalArgumentException("connectTimeout must be a number."))
-        return
-      }
-      connectTimeout = options.getInt("connectTimeout")
-    }
-    if (options.hasKey("writeTimeout")) {
-      if (options.getType("writeTimeout") != ReadableType.Number) {
-        promise.reject(IllegalArgumentException("writeTimeout must be a number."))
-        return
-      }
-      writeTimeout = options.getInt("writeTimeout")
-    }
-    if (options.hasKey("readTimeout")) {
-      if (options.getType("readTimeout") != ReadableType.Number) {
-        promise.reject(IllegalArgumentException("readTimeout must be a number."))
-        return
-      }
-      readTimeout = options.getInt("readTimeout")
-    }
-    httpStack = OkHttpStack(OkHttpClient().newBuilder()
-            .followRedirects(followRedirects)
-            .followSslRedirects(followSslRedirects)
-            .retryOnConnectionFailure(retryOnConnectionFailure)
-            .connectTimeout(connectTimeout.toLong(), TimeUnit.SECONDS)
-            .writeTimeout(writeTimeout.toLong(), TimeUnit.SECONDS)
-            .readTimeout(readTimeout.toLong(), TimeUnit.SECONDS)
-            .cache(null)
-            .build())
+  /** Returns the value of [key] if present, validating its type; throws [IllegalArgumentException] otherwise. */
+  private inline fun <T> ReadableMap.optional(
+    key: String,
+    type: ReadableType,
+    typeName: String,
+    read: ReadableMap.(String) -> T
+  ): T? {
+    if (!hasKey(key)) return null
+    require(getType(key) == type) { "$key must be $typeName." }
+    return read(key)
   }
 
-  /*
-   * Starts a file upload.
-   * Returns a promise with the string ID of the upload.
+  private fun configureUploadServiceHttpStack(options: ReadableMap) {
+    val followRedirects = options.optional("followRedirects", ReadableType.Boolean, "a boolean") { getBoolean(it) } ?: true
+    val followSslRedirects = options.optional("followSslRedirects", ReadableType.Boolean, "a boolean") { getBoolean(it) } ?: true
+    val retryOnConnectionFailure = options.optional("retryOnConnectionFailure", ReadableType.Boolean, "a boolean") { getBoolean(it) } ?: true
+    val connectTimeout = options.optional("connectTimeout", ReadableType.Number, "a number") { getInt(it) } ?: 15
+    val writeTimeout = options.optional("writeTimeout", ReadableType.Number, "a number") { getInt(it) } ?: 30
+    val readTimeout = options.optional("readTimeout", ReadableType.Number, "a number") { getInt(it) } ?: 30
+
+    // TODO: make 'cache' customizable
+    UploadServiceConfig.httpStack = OkHttpStack(
+      OkHttpClient.Builder()
+        .followRedirects(followRedirects)
+        .followSslRedirects(followSslRedirects)
+        .retryOnConnectionFailure(retryOnConnectionFailure)
+        .connectTimeout(connectTimeout.toLong(), TimeUnit.SECONDS)
+        .writeTimeout(writeTimeout.toLong(), TimeUnit.SECONDS)
+        .readTimeout(readTimeout.toLong(), TimeUnit.SECONDS)
+        .cache(null)
+        .build()
+    )
+  }
+
+  private fun ReadableMap.stringOrEmpty(key: String): String = if (hasKey(key)) getString(key) ?: "" else ""
+
+  private fun ReadableMap.booleanOrFalse(key: String): Boolean = hasKey(key) && getBoolean(key)
+
+  private fun buildNotificationConfig(notification: ReadableMap) = UploadNotificationConfig(
+    notificationChannelId = notificationChannelId,
+    isRingToneEnabled = notification.booleanOrFalse("enableRingTone"),
+    progress = UploadNotificationStatusConfig(
+      title = notification.stringOrEmpty("onProgressTitle"),
+      message = notification.stringOrEmpty("onProgressMessage")
+    ),
+    success = UploadNotificationStatusConfig(
+      title = notification.stringOrEmpty("onCompleteTitle"),
+      message = notification.stringOrEmpty("onCompleteMessage"),
+      autoClear = notification.booleanOrFalse("autoClear")
+    ),
+    error = UploadNotificationStatusConfig(
+      title = notification.stringOrEmpty("onErrorTitle"),
+      message = notification.stringOrEmpty("onErrorMessage")
+    ),
+    cancelled = UploadNotificationStatusConfig(
+      title = notification.stringOrEmpty("onCancelledTitle"),
+      message = notification.stringOrEmpty("onCancelledMessage")
+    )
+  )
+
+  /**
+   * Starts a file upload. Resolves with the string ID of the upload.
    */
   @ReactMethod
   fun startUpload(options: ReadableMap, promise: Promise) {
-    for (key in arrayOf("url", "path")) {
-      if (!options.hasKey(key)) {
-        promise.reject(java.lang.IllegalArgumentException("Missing '$key' field."))
-        return
-      }
-      if (options.getType(key) != ReadableType.String) {
-        promise.reject(java.lang.IllegalArgumentException("$key must be a string."))
-        return
-      }
-    }
-    if (options.hasKey("headers") && options.getType("headers") != ReadableType.Map) {
-      promise.reject(java.lang.IllegalArgumentException("headers must be a hash."))
-      return
-    }
-    if (options.hasKey("notification") && options.getType("notification") != ReadableType.Map) {
-      promise.reject(java.lang.IllegalArgumentException("notification must be a hash."))
-      return
-    }
-    configureUploadServiceHTTPStack(options, promise)
-    var requestType: String? = "raw"
-    if (options.hasKey("type")) {
-      requestType = options.getString("type")
-      if (requestType == null) {
-        promise.reject(java.lang.IllegalArgumentException("type must be string."))
-        return
-      }
-      if (requestType != "raw" && requestType != "multipart") {
-        promise.reject(java.lang.IllegalArgumentException("type should be string: raw or multipart."))
-        return
-      }
-    }
-    val notification: WritableMap = WritableNativeMap()
-    notification.putBoolean("enabled", true)
-    if (options.hasKey("notification")) {
-      notification.merge(options.getMap("notification")!!)
-    }
-
-    val application = reactContext.applicationContext as Application
-
-    reactContext.addLifecycleEventListener(this)
-
-    if (notification.hasKey("notificationChannel")) {
-      notificationChannelID = notification.getString("notificationChannel")!!
-    }
-
-    createNotificationChannel()
-
-    initialize(application, notificationChannelID, BuildConfig.DEBUG)
-
-    if(!isGlobalRequestObserver) {
-      isGlobalRequestObserver = true
-      GlobalRequestObserver(application, GlobalRequestObserverDelegate(reactContext))
-    }
-
-    val url = options.getString("url")
-    val filePath = options.getString("path")
-    val method = if (options.hasKey("method") && options.getType("method") == ReadableType.String) options.getString("method") else "POST"
-    val maxRetries = if (options.hasKey("maxRetries") && options.getType("maxRetries") == ReadableType.Number) options.getInt("maxRetries") else 2
-    val customUploadId = if (options.hasKey("customUploadId") && options.getType("method") == ReadableType.String) options.getString("customUploadId") else null
     try {
-      val request = if (requestType == "raw") {
-        BinaryUploadRequest(this.reactApplicationContext, url!!)
-                .setFileToUpload(filePath!!)
-      } else {
-        if (!options.hasKey("field")) {
-          promise.reject(java.lang.IllegalArgumentException("field is required field for multipart type."))
-          return
-        }
-        if (options.getType("field") != ReadableType.String) {
-          promise.reject(java.lang.IllegalArgumentException("field must be string."))
-          return
-        }
-        MultipartUploadRequest(this.reactApplicationContext, url!!)
-                .addFileToUpload(filePath!!, options.getString("field")!!)
-      }
-      request.setMethod(method!!)
-              .setMaxRetries(maxRetries)
-      if (notification.getBoolean("enabled")) {
-        val notificationConfig = UploadNotificationConfig(
-                notificationChannelId = notificationChannelID,
-                isRingToneEnabled = notification.hasKey("enableRingTone") && notification.getBoolean("enableRingTone"),
-                progress = UploadNotificationStatusConfig(
-                        title = if (notification.hasKey("onProgressTitle")) notification.getString("onProgressTitle")!! else "",
-                        message = if (notification.hasKey("onProgressMessage")) notification.getString("onProgressMessage")!! else ""
-                ),
-                success = UploadNotificationStatusConfig(
-                        title = if (notification.hasKey("onCompleteTitle")) notification.getString("onCompleteTitle")!! else "",
-                        message = if (notification.hasKey("onCompleteMessage")) notification.getString("onCompleteMessage")!! else "",
-                        autoClear = notification.hasKey("autoClear") && notification.getBoolean("autoClear")
-                ),
-                error = UploadNotificationStatusConfig(
-                        title = if (notification.hasKey("onErrorTitle")) notification.getString("onErrorTitle")!! else "",
-                        message = if (notification.hasKey("onErrorMessage")) notification.getString("onErrorMessage")!! else ""
-                ),
-                cancelled = UploadNotificationStatusConfig(
-                        title = if (notification.hasKey("onCancelledTitle")) notification.getString("onCancelledTitle")!! else "",
-                        message = if (notification.hasKey("onCancelledMessage")) notification.getString("onCancelledMessage")!! else ""
-                )
-        )
-        request.setNotificationConfig { _, _ ->
-          notificationConfig
-        }
-      }
-      if (options.hasKey("parameters")) {
-        if (requestType == "raw") {
-          promise.reject(java.lang.IllegalArgumentException("Parameters supported only in multipart type"))
-          return
-        }
-        val parameters = options.getMap("parameters")
-        val keys = parameters!!.keySetIterator()
-        while (keys.hasNextKey()) {
-          val key = keys.nextKey()
-          if (parameters.getType(key) != ReadableType.String) {
-            promise.reject(java.lang.IllegalArgumentException("Parameters must be string key/values. Value was invalid for '$key'"))
-            return
-          }
-          request.addParameter(key, parameters.getString(key)!!)
-        }
-      }
-      if (options.hasKey("headers")) {
-        val headers = options.getMap("headers")
-        val keys = headers!!.keySetIterator()
-        while (keys.hasNextKey()) {
-          val key = keys.nextKey()
-          if (headers.getType(key) != ReadableType.String) {
-            promise.reject(java.lang.IllegalArgumentException("Headers must be string key/values.  Value was invalid for '$key'"))
-            return
-          }
-          request.addHeader(key, headers.getString(key)!!)
-        }
-      }
-      if (customUploadId != null)
-        request.setUploadID(customUploadId)
-
-      val uploadId = request.startUpload()
-      promise.resolve(uploadId)
-    } catch (exc: java.lang.Exception) {
-      exc.printStackTrace()
+      resolveUpload(options, promise)
+    } catch (exc: IllegalArgumentException) {
+      promise.reject(exc)
+    } catch (exc: Exception) {
       Log.e(TAG, exc.message, exc)
       promise.reject(exc)
     }
   }
 
-  /*
-   * Cancels file upload
-   * Accepts upload ID as a first argument, this upload will be cancelled
-   * Event "cancelled" will be fired when upload is cancelled.
+  private fun resolveUpload(options: ReadableMap, promise: Promise) {
+    for (key in arrayOf("url", "path")) {
+      require(options.hasKey(key)) { "Missing '$key' field." }
+      require(options.getType(key) == ReadableType.String) { "$key must be a string." }
+    }
+    require(!options.hasKey("headers") || options.getType("headers") == ReadableType.Map) { "headers must be a hash." }
+    require(!options.hasKey("notification") || options.getType("notification") == ReadableType.Map) { "notification must be a hash." }
+
+    configureUploadServiceHttpStack(options)
+
+    val requestType = if (options.hasKey("type")) {
+      val type = requireNotNull(options.getString("type")) { "type must be string." }
+      require(type == TYPE_RAW || type == TYPE_MULTIPART) { "type should be string: raw or multipart." }
+      type
+    } else {
+      TYPE_RAW
+    }
+
+    val notification = Arguments.createMap().apply {
+      putBoolean("enabled", true)
+      options.getMap("notification")?.let { merge(it) }
+    }
+
+    val application = reactContext.applicationContext as Application
+    reactContext.addLifecycleEventListener(this)
+
+    if (notification.hasKey("notificationChannel")) {
+      notificationChannelId = notification.getString("notificationChannel") ?: notificationChannelId
+    }
+    createNotificationChannel()
+
+    val isDebuggable = (application.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    UploadServiceConfig.initialize(application, notificationChannelId, isDebuggable)
+
+    if (!isGlobalRequestObserverRegistered) {
+      isGlobalRequestObserverRegistered = true
+      GlobalRequestObserver(application, GlobalRequestObserverDelegate(reactContext))
+    }
+
+    val url = options.getString("url")!!
+    val filePath = options.getString("path")!!
+    val method = options.optional("method", ReadableType.String, "a string") { getString(it) } ?: "POST"
+    val maxRetries = if (options.hasKey("maxRetries") && options.getType("maxRetries") == ReadableType.Number) options.getInt("maxRetries") else 2
+    val customUploadId = if (options.hasKey("customUploadId") && options.getType("customUploadId") == ReadableType.String) options.getString("customUploadId") else null
+
+    val request = if (requestType == TYPE_RAW) {
+      require(!options.hasKey("parameters")) { "Parameters supported only in multipart type" }
+      BinaryUploadRequest(reactContext, url).setFileToUpload(filePath)
+    } else {
+      require(options.hasKey("field")) { "field is required field for multipart type." }
+      require(options.getType("field") == ReadableType.String) { "field must be string." }
+      MultipartUploadRequest(reactContext, url).addFileToUpload(filePath, options.getString("field")!!)
+    }
+
+    request.setMethod(method).setMaxRetries(maxRetries)
+
+    if (notification.getBoolean("enabled")) {
+      val notificationConfig = buildNotificationConfig(notification)
+      request.setNotificationConfig { _, _ -> notificationConfig }
+    }
+
+    options.getMap("parameters")?.let { parameters ->
+      val keys = parameters.keySetIterator()
+      while (keys.hasNextKey()) {
+        val key = keys.nextKey()
+        require(parameters.getType(key) == ReadableType.String) {
+          "Parameters must be string key/values. Value was invalid for '$key'"
+        }
+        request.addParameter(key, parameters.getString(key)!!)
+      }
+    }
+
+    options.getMap("headers")?.let { headers ->
+      val keys = headers.keySetIterator()
+      while (keys.hasNextKey()) {
+        val key = keys.nextKey()
+        require(headers.getType(key) == ReadableType.String) {
+          "Headers must be string key/values.  Value was invalid for '$key'"
+        }
+        request.addHeader(key, headers.getString(key)!!)
+      }
+    }
+
+    customUploadId?.let { request.setUploadID(it) }
+
+    promise.resolve(request.startUpload())
+  }
+
+  /**
+   * Cancels a file upload by ID.
    */
   @ReactMethod
   fun cancelUpload(cancelUploadId: String?, promise: Promise) {
-    if (cancelUploadId !is String) {
-      promise.reject(java.lang.IllegalArgumentException("Upload ID must be a string"))
+    if (cancelUploadId == null) {
+      promise.reject(IllegalArgumentException("Upload ID must be a string"))
       return
     }
     try {
       UploadService.stopUpload(cancelUploadId)
       promise.resolve(true)
-    } catch (exc: java.lang.Exception) {
-      exc.printStackTrace()
+    } catch (exc: Exception) {
       Log.e(TAG, exc.message, exc)
       promise.reject(exc)
     }
   }
 
-  /*
-   * Cancels all file uploads
+  /**
+   * Cancels all file uploads.
    */
   @ReactMethod
   fun stopAllUploads(promise: Promise) {
     try {
       UploadService.stopAllUploads()
       promise.resolve(true)
-    } catch (exc: java.lang.Exception) {
-      exc.printStackTrace()
+    } catch (exc: Exception) {
       Log.e(TAG, exc.message, exc)
       promise.reject(exc)
     }
   }
 
-  // Customize the notification channel as you wish. This is only for a bare minimum example
   private fun createNotificationChannel() {
-    if (Build.VERSION.SDK_INT >= 26) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       val channel = NotificationChannel(
-              notificationChannelID,
-              "Background Upload Channel",
-              NotificationManager.IMPORTANCE_LOW
+        notificationChannelId,
+        "Background Upload Channel",
+        NotificationManager.IMPORTANCE_LOW
       )
-      val manager = reactApplicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      val manager = reactContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
       manager.createNotificationChannel(channel)
     }
   }
 
-  override fun onHostResume() {
-  }
+  override fun onHostResume() = Unit
 
-  override fun onHostPause() {
-  }
+  override fun onHostPause() = Unit
 
-  override fun onHostDestroy() {
+  override fun onHostDestroy() = Unit
+
+  private companion object {
+    const val NAME = "RNFileUploader"
+    const val TAG = "UploaderBridge"
+    const val DEFAULT_NOTIFICATION_CHANNEL = "BackgroundUploadChannel"
+    const val TYPE_RAW = "raw"
+    const val TYPE_MULTIPART = "multipart"
   }
 }
