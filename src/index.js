@@ -6,6 +6,14 @@ import { NativeModules, DeviceEventEmitter } from 'react-native';
 
 export type UploadEvent = 'progress' | 'error' | 'completed' | 'cancelled';
 
+export type UploadStatus = {
+  id: string,
+  progress: number,
+  state: 'pending' | 'running' | 'cancelling',
+  bytesSent: number,
+  totalBytes: number,
+};
+
 export type NotificationArgs = {
   enabled: boolean,
 };
@@ -119,4 +127,35 @@ export const addListener = (
   });
 };
 
-export default { startUpload, cancelUpload, addListener, getFileInfo };
+/*
+Gets the status of an active upload by its string ID.
+
+Resolves with an object, or null if there is no active upload with that ID
+(it never started, or already completed / errored / was cancelled):
+  { id: string, progress: number (0-100), state: 'pending' | 'running' | 'cancelling', bytesSent: number, totalBytes: number }
+
+Will reject if ID format is invalid.
+*/
+export const getUploadById = (uploadId: string): Promise<UploadStatus | null> => {
+  if (typeof uploadId !== 'string') {
+    return Promise.reject(new Error('Upload ID must be a string'));
+  }
+  return NativeModule.getUploadById(uploadId);
+};
+
+/*
+Gets the statuses of all active uploads.
+
+Resolves with an array of the same objects as getUploadById (empty if nothing is uploading).
+*/
+export const getUploadsList = (): Promise<Array<UploadStatus>> =>
+  NativeModule.getUploadsList();
+
+export default {
+  startUpload,
+  cancelUpload,
+  addListener,
+  getFileInfo,
+  getUploadById,
+  getUploadsList,
+};

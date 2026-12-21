@@ -9,6 +9,16 @@ declare module "react-native-background-upload" {
         progress: number
     }
 
+    export interface UploadStatus extends ProgressData {
+        /** Upload ID (the `customUploadId`, or the ID returned by `startUpload`) */
+        id: string
+        /** Upload progress, 0-100 */
+        progress: number
+        state: 'pending' | 'running' | 'cancelling'
+        bytesSent: number
+        totalBytes: number
+    }
+
     export interface ErrorData extends EventData {
         error: string
     }
@@ -119,6 +129,10 @@ declare module "react-native-background-upload" {
         static addListener(event: 'cancelled', uploadId: uploadId | null, callback: (data: EventData) => void): EventSubscription
         static getFileInfo(path: string): Promise<FileInfo>
         static cancelUpload(uploadId: uploadId): Promise<boolean>
+        /** Status of an active upload, or `null` if there is no active upload with this ID. */
+        static getUploadById(uploadId: uploadId): Promise<UploadStatus | null>
+        /** Statuses of all active uploads. */
+        static getUploadsList(): Promise<UploadStatus[]>
     }
 
 }
